@@ -1,0 +1,50 @@
+/// Which program goes: the rules, without Windows in them.
+namespace oom
+
+struct Trouble { why: str }
+fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+fn lower(text: str) -> str { std.text.lower(text).replace("/", "\\") }
+
+/// Programs that are never ended: without them there is no screen, no session or no way back in.
+const NEVER: str = "|system|registry|idle|secure system|memory compression|smss|csrss|wininit|winlogon|services|lsass|svchost|dwm|explorer|sihost|fontdrvhost|ctfmon|taskhostw|conhost|logonui|userinit|startmenuexperiencehost|shellexperiencehost|shellhost|searchhost|runtimebroker|applicationframehost|textinputhost|taskmgr|msmpeng|sshd|vmmemwsl|vmmem|earlyoom|"
+
+/// `cargo` is a program name; with a `\` it is a piece of a path, such as `\target\`.
+fn fits(rule: str, name: str, text: str) -> bool { if rule.contains("\\") { text.contains(rule) } else { rule == name } }
+
+/// The name as Windows tools show it: lower case, without `.exe`.
+fn short(name: str) -> str {
+    let n = lower(name)
+    if n.ends_with(".exe") { n[0..n.len() - 4].clone() } else { n }
+}
+
+struct Rules { only: Vec<str>, avoid: Vec<str>, windows: str }
+
+/// `only` looks at the program's own path. `avoid` also looks at its command line, because a script runs inside `node` or `python`.
+fn Rules.may_end(r: Rules, name: str, path: str, line: str) -> bool {
+    let n = short(name)
+    let p = lower(path)
+    if p.is_empty() || NEVER.contains("|$n|") || (p.starts_with(r.windows) && n != "powershell") { return false }
+    let all = "$p ${lower(line)}"
+    if r.avoid.any({ a => fits(a, n, all) }) { return false }
+    r.only.is_empty() || r.only.any({ o => fits(o, n, p) })
+}
+
+test "a name is the whole name, a path is a piece of it" {
+    let r = Rules { only: ["cargo", "\\target\\"], avoid: ["\\agent\\", "keep"], windows: "c:\\windows\\" }
+    assert r.may_end("cargo.exe", "C:\\bin\\cargo.exe", "")
+    assert !r.may_end("cargo-watch.exe", "C:\\bin\\cargo-watch.exe", "")
+    assert r.may_end("game.exe", "E:\\x\\Target\\game.exe", "")
+    assert !r.may_end("game.exe", "E:\\x\\game.exe", "game.exe E:\\x\\target\\a")
+    assert !r.may_end("keep.exe", "E:\\target\\keep.exe", "")
+    assert !r.may_end("cargo.exe", "C:\\bin\\cargo.exe", "cargo C:/x/agent/y")
+}
+
+test "without `only`, anything but Windows itself" {
+    let r = Rules { only: [], avoid: [], windows: "c:\\windows\\" }
+    assert r.may_end("game.exe", "D:\\game.exe", "")
+    assert !r.may_end("dwm.exe", "C:\\Windows\\System32\\dwm.exe", "")
+    assert !r.may_end("explorer.exe", "D:\\explorer.exe", "")
+    assert !r.may_end("notepad.exe", "C:\\Windows\\notepad.exe", "")
+    assert !r.may_end("unknown.exe", "", "")
+}

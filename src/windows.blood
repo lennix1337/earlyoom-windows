@@ -1,0 +1,136 @@
+/// The direct calls to Windows. Structures are read by position in a list of bytes; sizes and positions are the documented ones for 64 bits.
+namespace oom
+
+/// external: a handle is a 64-bit number; zero is null.
+shareable extern service Win {
+    fn memory(@ptr mut data: [u8]) -> i32 = "GlobalMemoryStatusEx"
+    fn query_system(class: i32, @ptr mut data: [u8], size: u32, mut got: u32) -> i32 = "NtQuerySystemInformation"
+    fn query_process(process: u64, class: i32, @ptr mut data: [u8], size: u32, mut got: u32) -> i32 = "NtQueryInformationProcess"
+    fn copy(@ptr mut into: [u8], from: u64, size: u64) = "RtlMoveMemory"
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn end_process(process: u64, code: u32) -> i32 = "TerminateProcess"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn image(process: u64, flags: u32, @ptr mut out: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+    fn this_process() -> u64 = "GetCurrentProcess"
+    fn this_pid() -> u32 = "GetCurrentProcessId"
+    fn set_priority(process: u64, class: u32) -> i32 = "SetPriorityClass"
+    fn create_mutex(security: u64, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn create_window(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy_window(window: u64) -> i32 = "DestroyWindow"
+    fn load_icon(module: u64, name: u64) -> u64 = "LoadIconW"
+    fn notify(message: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW"
+}
+
+const TOO_SMALL: i32 = -1_073_741_820
+
+fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+fn u32_at(b: [u8], at: u64) -> u64 { u16_at(b, at) | (u16_at(b, at + 2) << 16) }
+fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at) | (u32_at(b, at + 4) << 32) }
+fn put_number(mut b: Vec<u8>, at: u64, n: u64, size: u64) { for i in 0..size { b[at + i] = ((n >> (i * 8)) & 255).to_u8() } }
+fn put_text(mut b: Vec<u8>, at: u64, text: str, most: u64) {
+    let raw = wide(text)
+    for i in 0..std.num.min(raw.len() - 1, most) { put_number(mut b, at + i * 2, raw[i].to_u64(), 2) }
+}
+fn zeroed(size: u64) -> Vec<u8> { Vec.filled(size, 0) }
+fn wide(text: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(text) }
+fn text_at(b: [u8], at: u64, bytes: u64) -> str {
+    let raw: Vec<u16> = Vec.with_capacity(bytes / 2)
+    for i in 0..bytes / 2 { raw.push(u16_at(b, at + i * 2).to_u16()) }
+    std.sys.utf16_slice_to_utf8(raw) ?? "?"
+}
+
+/// What Windows can still promise to programs, and the most it can promise with the page files at their present size.
+struct Memory { free: u64, limit: u64 }
+
+fn memory_now(mut room: Vec<u8>) -> Memory needs { Win } fails { Trouble } {
+    put_number(mut room, 0, 64, 4)
+    if Win.memory(mut room) == 0 { fail trouble("GlobalMemoryStatusEx failed (${Win.last_error()})") }
+    Memory { free: u64_at(room, 32), limit: u64_at(room, 24) }
+}
+
+struct Proc { pid: u64, name: str, private_: u64 }
+
+/// Every process, with the memory only it holds. `room` is kept between calls: there may be nothing left to ask for when it matters.
+fn processes(mut room: Vec<u8>) -> Vec<Proc> needs { Win } fails { Trouble } {
+    let got: u32 = 0
+    while true {
+        let size = room.len().to_u32()
+        let status = Win.query_system(5, mut room, size, mut got)
+        if status == 0 { break }
+        if status != TOO_SMALL || room.len() > 268_435_456 { fail trouble("NtQuerySystemInformation answered $status") }
+        room = zeroed(got.to_u64() + 1_048_576)
+    }
+    let out: Vec<Proc> = Vec.with_capacity(1024)
+    let at: u64 = 0
+    while true {
+        let size = u16_at(room, at + 56)
+        let place = u64_at(room, at + 64)
+        let name = ""
+        if place != 0 && size > 0 {
+            let letters = zeroed(size)
+            Win.copy(mut letters, place, size)
+            name = text_at(letters, 0, size)
+        }
+        out.push(Proc { pid: u64_at(room, at + 80), name, private_: u64_at(room, at + 200) })
+        let next = u32_at(room, at)
+        if next == 0 { break }
+        at += next
+    }
+    out
+}
+
+/// A process held open, so that its number cannot pass to another one between the choice and the end.
+struct Held { handle: u64, path: str, line: str }
+
+/// Nothing when Windows does not let this user end it.
+fn hold(pid: u64) -> Option<Held> needs { Win } {
+    // external: SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE.
+    let handle = Win.open_process(0x0010_0000 | 0x1000 | 0x1, 0, pid.to_u32())
+    if handle == 0 { return .None }
+    let raw: Vec<u16> = Vec.filled(4_096, 0)
+    let size: u32 = 4_095
+    let path = if Win.image(handle, 0, mut raw, mut size) != 0 { std.sys.utf16_slice_to_utf8(raw.view_of()[0..size.to_u64()]) ?? "" } else { "" }
+    let data = zeroed(70_000)
+    let got: u32 = 0
+    // external: ProcessCommandLineInformation; the text comes after a header of 16 bytes.
+    let line = if Win.query_process(handle, 60, mut data, 70_000, mut got) == 0 { text_at(data, 16, std.num.min(u16_at(data, 0), 69_984)) } else { "" }
+    .Some(Held { handle, path, line })
+}
+
+/// True when it is gone.
+fn Held.end(h: Held) -> bool needs { Win } { Win.end_process(h.handle, 137) != 0 && Win.wait(h.handle, 3_000) == 0 }
+
+/// One copy at a time; the lock goes away with the process.
+fn only_one() -> bool needs { Win } {
+    let handle = Win.create_mutex(0, 0, wide("Global\\earlyoom-windows"))
+    if handle == 0 { return false }
+    let answer = Win.wait(handle, 0)
+    // external: 0x80 is a lock left by a process that died.
+    answer == 0 || answer == 0x80
+}
+
+/// A notice at the corner of the screen, taken away by `hide`.
+struct Notice { window: u64, data: Vec<u8> }
+
+fn show(title: str, text: str) -> Notice needs { Win } {
+    let window = Win.create_window(0, wide("STATIC"), wide(title), 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // external: NOTIFYICONDATAW has 976 bytes. NIF_ICON, NIF_TIP and NIF_INFO; 32515 is the warning icon.
+    let data = zeroed(976)
+    put_number(mut data, 0, 976, 4)
+    put_number(mut data, 8, window, 8)
+    put_number(mut data, 16, 1, 4)
+    put_number(mut data, 20, 0x2 | 0x4 | 0x10, 4)
+    put_number(mut data, 32, Win.load_icon(0, 32_515), 8)
+    put_text(mut data, 40, title, 127)
+    put_text(mut data, 304, text, 255)
+    put_text(mut data, 820, title, 63)
+    put_number(mut data, 948, 2, 4)
+    let _ = Win.notify(0, data)
+    Notice { window, data }
+}
+fn hide(n: Notice) needs { Win } {
+    let _ = Win.notify(2, n.data)
+    let _ = Win.destroy_window(n.window)
+}

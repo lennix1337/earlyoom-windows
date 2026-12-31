@@ -1,0 +1,171 @@
+/// Watches the memory Windows can still promise and ends the largest program before it runs out.
+namespace oom
+
+const USAGE: str = "usage: earlyoom [options]
+  --min-free N     act when less than N per cent of the commit limit is free (10)
+  --min-size N     leave programs under N MB alone (300)
+  --only A,B       end only these: a program name, or a piece of its path with a \\
+  --avoid A,B      never end these; a piece of path also looks at the command line
+  --log FILE       where each action is written (%LOCALAPPDATA%\\earlyoom-windows\\log.txt)
+  --dry-run        say what would be ended, end nothing
+  --once           look once, act once if needed, and leave"
+
+const MB: u64 = 1_048_576
+/// Between two looks. One look takes about a microsecond.
+const PAUSE_MS: i64 = 200
+const NOTICE_LOOKS: u64 = 50
+
+bundle Machine = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, Win }
+
+struct Setup { min_free: u64, min_size: u64, rules: Rules, log: str, dry: bool, once: bool }
+
+fn names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(text, ",") {
+        let p = lower(std.text.trim(part))
+        if !p.is_empty() { out.push(if p.contains("\\") { p.clone() } else { short(p) }) }
+    }
+    out
+}
+
+fn whole(name: str, text: str, most: u64) -> u64 fails { Trouble } {
+    let n = std.num.parse_u64(text) catch { _ => fail trouble("$name needs a whole number, not \"$text\"") }
+    if n > most { fail trouble("$name goes up to $most") }
+    n
+}
+
+fn setup(args: Vec<str>) -> Setup needs { std.sys.Env } fails { Trouble } {
+    let windows = "${lower(std.sys.Env.var("SystemRoot") ?? "C:\\Windows")}\\"
+    let s = Setup { min_free: 10, min_size: 300, rules: Rules { only: [], avoid: [], windows }, log: "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\earlyoom-windows\\log.txt", dry: false, once: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--dry-run" {
+            s.dry = true
+            continue
+        }
+        if a == "--once" {
+            s.once = true
+            continue
+        }
+        if !["--min-free", "--min-size", "--only", "--avoid", "--log"].any({ k => k == a }) { fail trouble("unknown option $a\n$USAGE") }
+        if i >= args.len() { fail trouble("$a needs a value\n$USAGE") }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--min-free" => { s.min_free = whole(a, v, 100)? }
+            "--min-size" => { s.min_size = whole(a, v, 1_000_000)? }
+            "--only" => {
+                s.rules.only = names(v)
+                // An empty list means everything, so a slip here must not widen what can be ended.
+                if s.rules.only.is_empty() { fail trouble("--only is empty") }
+            }
+            "--avoid" => { s.rules.avoid = names(v) }
+            _ => { s.log = v }
+        }
+    }
+    s
+}
+
+fn bytes_of(text: str) -> [u8] from { text } { text }
+fn gb(bytes: u64) -> str { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_073_741_824.0, 1)} GB" }
+
+/// The log is for the person reading later; a full disk must not stop the watch.
+fn write_down(s: Setup, text: str) needs { Machine } {
+    std.sys.Stdio.write_out("$text\n") ?? ()
+    let now = std.sys.Clock.wall()
+    let date = std.time.at_offset(now, std.sys.Clock.zone_offset(now) ?? 0)
+    let done = try {
+        let fd = std.sys.Fs.open(s.log, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes_of("${std.text.show(date)} $text\n"))?
+    }
+    if done is .Err(_) { std.sys.Stdio.eprintln("could not write ${s.log}") }
+}
+
+/// Ends the largest program the rules allow. Says what it did, or why there was nothing to do.
+fn act(s: Setup, m: Memory, mut room: Vec<u8>) -> (bool, str) needs { Machine } fails { Trouble } {
+    let all = processes(mut room)?
+    all.sort_by { (a: Proc, b: Proc) -> Ordering => b.private_.cmp(a.private_) }
+    let me = Win.this_pid().to_u64()
+    let sum: u64 = 0
+    for p in all { sum = sum.saturating_add(p.private_) }
+    let largest: Vec<str> = []
+    for i in 0..std.num.min(all.len(), 5) { largest.push("${all[i].name} ${all[i].pid} ${gb(all[i].private_)}") }
+    let used = m.limit.saturating_sub(m.free)
+    // Memory in no program's name: the kernel, drivers and shared sections.
+    let picture = "free ${gb(m.free)} of ${gb(m.limit)}; outside programs ${gb(used.saturating_sub(sum))}; largest: ${std.text.join(largest, ", ")}"
+    for p in all {
+        if p.private_ < s.min_size * MB { break }
+        if p.pid == me || p.pid == 0 { continue }
+        let .Some(h) = hold(p.pid) else { continue }
+        defer { let _ = Win.close(h.handle) }
+        if !s.rules.may_end(p.name, h.path, h.line) { continue }
+        if s.dry { return (false, "would end ${p.name} ${p.pid} (${gb(p.private_)}) ${h.path}; $picture") }
+        if h.end() { return (true, "ended ${p.name} ${p.pid} (${gb(p.private_)}) ${h.path}; $picture") }
+        std.sys.Stdio.eprintln("${p.name} ${p.pid} did not end (${Win.last_error()})")
+    }
+    (false, "low memory, and nothing the rules allow to end; $picture")
+}
+
+fn watch(s: Setup) -> u8 needs { Machine } fails { Trouble } {
+    // Everything the bad moment needs is asked for now, with a first look that ends nothing.
+    let status = zeroed(64)
+    let room = zeroed(4 * MB)
+    let _ = processes(mut room)?
+    // external: HIGH_PRIORITY_CLASS.
+    let _ = Win.set_priority(Win.this_process(), 0x80)
+    let cut = s.log.replace("/", "\\").rfind("\\") ?? 0
+    if cut > 0 { std.sys.Fs.make_dir_all(s.log[0..cut].clone()) ?? () }
+    let told = false
+    let notices: Vec<Notice> = []
+    let left: u64 = 0
+    while true {
+        let m = memory_now(mut status)?
+        if m.free < m.limit / 100 * s.min_free {
+            let (ended_, text) = act(s, m, mut room)?
+            // Nothing to end is said once, until memory comes back.
+            if ended_ || !told {
+                write_down(s, text)
+                if !s.once {
+                    for n in notices { hide(n) }
+                    notices = [show("Low memory", text[0..text.find(";") ?? text.len()])]
+                    left = NOTICE_LOOKS
+                }
+            }
+            told = !ended_
+            if s.once { return if ended_ { 0 } else { 1 } }
+        } else {
+            told = false
+            if s.once { return 0 }
+        }
+        if left > 0 {
+            left -= 1
+            if left == 0 {
+                for n in notices { hide(n) }
+                notices = []
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(PAUSE_MS))
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win } {
+        let args = std.os.args()
+        if args.any({ a => a == "--help" || a == "-h" }) {
+            std.sys.Stdio.write_out("$USAGE\n") ?? ()
+            return 0
+        }
+        try {
+            let s = setup(args)?
+            if !s.once && !only_one() { fail trouble("already running") }
+            watch(s)?
+        } catch { Trouble { why } => {
+            std.sys.Stdio.eprintln("earlyoom: $why")
+            2
+        } }
+    }
+}

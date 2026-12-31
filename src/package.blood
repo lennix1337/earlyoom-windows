@@ -1,0 +1,13 @@
+Package {
+    name: "earlyoom_windows"
+    version: "0.1.0"
+    entry: "oom.main"
+    ffi: Ffi {
+        symbols: [
+            "GlobalMemoryStatusEx", "NtQuerySystemInformation", "NtQueryInformationProcess", "RtlMoveMemory", "OpenProcess", "TerminateProcess", "WaitForSingleObject", "QueryFullProcessImageNameW", "CloseHandle", "GetLastError",
+            "GetCurrentProcess", "GetCurrentProcessId", "SetPriorityClass", "CreateMutexW", "CreateWindowExW", "DestroyWindow", "LoadIconW", "Shell_NotifyIconW"
+        ]
+        windows: Link { libs: ["ntdll", "user32", "shell32"] }
+    }
+    windows: Windows { product: "earlyoom-windows", description: "Ends the largest program before Windows runs out of memory" }
+}
