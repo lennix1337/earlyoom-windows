@@ -45,3 +45,5 @@ try {
 }
 Write-Host "$checks checks, $wrong wrong"
 if ($wrong) { throw 'The tests failed.' }
+# The last check expects a refusal; its exit code must not pass for the result.
+exit 0
