@@ -5,8 +5,8 @@
 param([switch]$Install, [string]$Options = '', [switch]$Uninstall)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$version = '0.0.28'
-$sum = '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b'
+$version = '0.0.30'
+$sum = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
 $task = 'earlyoom-windows'
 $target = Join-Path $env:USERPROFILE '.local\bin\earlyoom.exe'
 function Stop-Watch { if (Get-ScheduledTask -TaskName $task -ErrorAction Ignore) { Stop-ScheduledTask -TaskName $task }; Get-Process earlyoom -ErrorAction Ignore | Where-Object Path -EQ $target | Stop-Process -Force }
